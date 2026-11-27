@@ -680,11 +680,12 @@ for (const identifier of readdirSync(inputDirectory).sort()) {
     let best = null;
     for (const alternative of paletteAlternatives(form)) {
       for (const filtered of filterCandidates(alternative.samples, alternative.channels)) {
-        const standard = deflateSync(filtered, { level: 9 });
+        const standard = deflateSync(filtered, { level: 6 });
         const candidate = { form: alternative, raw: filtered, stream: standard };
         if (!best || standard.length < best.stream.length) best = candidate;
       }
     }
+    best.stream = deflateSync(best.raw, { level: 9 });
     const custom = originalDeflate(best.raw);
     if (!inflateSync(custom).equals(best.raw)) throw new Error('DEFLATE round trip');
     if (custom.length < best.stream.length) best.stream = custom;

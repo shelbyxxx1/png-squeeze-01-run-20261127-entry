@@ -20,7 +20,8 @@ same relative path. The default paths are `/input` and `/output`.
   Test first-occurrence and luminance palette orders, plus frequency order for
   non-grey palettes.
 - Compare signed-residual, byte-entropy, distinct-pair, and unfiltered scanlines
-  using zlib level 9. Keep every standard-compression candidate as a fallback.
+  using zlib level 6. Recompress the smallest screened candidate at level 9
+  as the standard-compression fallback.
 - Apply the original DEFLATE encoder to the best screened candidate: 32 KiB LZ77
   window, three-byte and eight-byte hash chains, and matches up to 258 bytes.
 - Parse each block twice with a backwards shortest-path algorithm. Sparse range
