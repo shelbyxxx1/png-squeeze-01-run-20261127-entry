@@ -59,6 +59,11 @@ function decode(bytes) {
   for (let row = 0; row < height; row++) {
     const filter = raw[row * (stride + 1)];
     if (filter > 4) throw new Error('PNG filter');
+    if (filter === 0) {
+      const source = row * (stride + 1) + 1;
+      raw.copy(samples, row * stride, source, source + stride);
+      continue;
+    }
     for (let column = 0; column < stride; column++) {
       const offset = row * stride + column;
       const left = column >= channels ? samples[offset - channels] : 0;
@@ -121,7 +126,7 @@ function reduce(rgba) {
     });
     const samples = Buffer.alloc(rgba.length >>> 2);
     for (let pixel = 0; pixel < samples.length; pixel++) samples[pixel] = colours.get(rgba.readUInt32BE(pixel * 4)).index;
-    return { type: 3, channels: 1, samples, palette, transparency, counts: entries.map(entry => entry.count) };
+    return { type: 3, channels: 1, samples, palette, transparency, grey, counts: entries.map(entry => entry.count) };
   }
   const type = grey ? opaque ? 0 : 4 : opaque ? 2 : 6;
   const channels = { 0: 1, 2: 3, 4: 2, 6: 4 }[type];
@@ -144,7 +149,7 @@ function filterCandidates(samples, channels) {
   const sumChoice = Buffer.alloc(720 * (stride + 1));
   const entropyChoice = Buffer.alloc(sumChoice.length);
   const pairChoice = Buffer.alloc(sumChoice.length);
-  const fixedChoices = [0, 1, 2, 4].map(filter => ({ filter, raw: Buffer.alloc(sumChoice.length) }));
+  const unfilteredChoice = Buffer.alloc(sumChoice.length);
   const variants = Array.from({ length: 5 }, () => Buffer.alloc(stride + 1));
   const histogram = new Uint32Array(256);
   const pairSeen = new Uint32Array(65536);
@@ -200,11 +205,11 @@ function filterCandidates(samples, channels) {
     variants[sumFilter].copy(sumChoice, row * (stride + 1));
     variants[entropyFilter].copy(entropyChoice, row * (stride + 1));
     variants[pairFilter].copy(pairChoice, row * (stride + 1));
-    for (const choice of fixedChoices) variants[choice.filter].copy(choice.raw, row * (stride + 1));
+    variants[0].copy(unfilteredChoice, row * (stride + 1));
   }
   const candidates = [sumChoice];
   if (!sumChoice.equals(entropyChoice)) candidates.push(entropyChoice);
-  for (const candidate of [pairChoice, ...fixedChoices.map(choice => choice.raw)]) {
+  for (const candidate of [pairChoice, unfilteredChoice]) {
     if (!candidates.some(previous => previous.equals(candidate))) candidates.push(candidate);
   }
   return candidates;
@@ -216,7 +221,9 @@ function paletteAlternatives(form) {
   const count = form.palette.length / 3;
   const entries = Array.from({ length: count }, (_, index) => index);
   const brightness = index => form.palette[index * 3] * 299 + form.palette[index * 3 + 1] * 587 + form.palette[index * 3 + 2] * 114;
-  for (const order of [entries.slice().sort((first, second) => form.counts[second] - form.counts[first] || first - second), entries.slice().sort((first, second) => brightness(first) - brightness(second) || first - second)]) {
+  const orders = [entries.slice().sort((first, second) => brightness(first) - brightness(second) || first - second)];
+  if (!form.grey) orders.unshift(entries.slice().sort((first, second) => form.counts[second] - form.counts[first] || first - second));
+  for (const order of orders) {
     if (order.every((entry, index) => entry === index)) continue;
     const palette = Buffer.alloc(form.palette.length);
     const transparency = form.transparency ? Buffer.alloc(count) : null;
@@ -350,7 +357,7 @@ class BitWriter {
   }
 }
 
-function findMatches(raw, start, end, head, previous, run, chainLimit) {
+function findMatches(raw, start, end, head, previous, run, chainLimit, longHead, longPrevious) {
   const offsets = new Uint32Array(end - start + 1);
   let records = new Uint32Array((end - start) * 2 + 128);
   let used = 0;
@@ -361,35 +368,49 @@ function findMatches(raw, start, end, head, previous, run, chainLimit) {
     offsets[position - start] = used;
     if (position + 2 >= raw.length) continue;
     const hash = ((raw[position] * 251 + raw[position + 1]) * 251 + raw[position + 2]) & 65535;
-    let candidate = head[hash];
-    previous[position & 32767] = candidate;
+    const nearest = head[hash];
+    previous[position & 32767] = nearest;
     head[hash] = position;
+    let extended = -1;
+    if (position + 7 < raw.length) {
+      const firstWord = (raw[position] << 24) | (raw[position + 1] << 16) | (raw[position + 2] << 8) | raw[position + 3];
+      const secondWord = (raw[position + 4] << 24) | (raw[position + 5] << 16) | (raw[position + 6] << 8) | raw[position + 7];
+      const longHash = (Math.imul(firstWord, 0x9e3779b1) ^ Math.imul(secondWord, 0x85ebca77)) >>> 14;
+      extended = longHead[longHash];
+      longPrevious[position & 32767] = extended;
+      longHead[longHash] = position;
+    }
     const maximum = Math.min(258, end - position);
     const earliest = Math.max(0, position - 32768);
     let longest = 2;
-    let visits = 0;
-    while (candidate >= earliest && candidate < position && visits++ < chainLimit && maximum > longest) {
-      if (raw[candidate + longest] === raw[position + longest] && raw[candidate] === raw[position] && raw[candidate + 1] === raw[position + 1] && raw[candidate + 2] === raw[position + 2]) {
-        const distance = position - candidate;
-        let length = 3;
-        if (lastPosition[distance] === position - 1) length = Math.max(length, Math.min(maximum, lastEnd[distance] - position));
-        length = Math.max(length, Math.min(maximum, run[position], run[candidate]));
-        while (length + 4 <= maximum && raw[position + length] === raw[candidate + length] && raw[position + length + 1] === raw[candidate + length + 1] && raw[position + length + 2] === raw[candidate + length + 2] && raw[position + length + 3] === raw[candidate + length + 3]) length += 4;
-        while (length < maximum && raw[position + length] === raw[candidate + length]) length++;
-        lastPosition[distance] = position;
-        lastEnd[distance] = position + length;
-        if (length > longest) {
-          if (used === records.length) {
-            const larger = new Uint32Array(records.length * 2);
-            larger.set(records);
-            records = larger;
+    for (let phase = 0; phase < 2 && maximum > longest; phase++) {
+      let candidate = phase === 0 ? nearest : extended;
+      const links = phase === 0 ? previous : longPrevious;
+      const limit = phase === 0 ? 12 : chainLimit;
+      let visits = 0;
+      while (candidate >= earliest && candidate < position && visits++ < limit && maximum > longest) {
+        if (raw[candidate + longest] === raw[position + longest] && raw[candidate] === raw[position] && raw[candidate + 1] === raw[position + 1] && raw[candidate + 2] === raw[position + 2]) {
+          const distance = position - candidate;
+          let length = 3;
+          if (lastPosition[distance] === position - 1) length = Math.max(length, Math.min(maximum, lastEnd[distance] - position));
+          length = Math.max(length, Math.min(maximum, run[position], run[candidate]));
+          while (length + 4 <= maximum && raw[position + length] === raw[candidate + length] && raw[position + length + 1] === raw[candidate + length + 1] && raw[position + length + 2] === raw[candidate + length + 2] && raw[position + length + 3] === raw[candidate + length + 3]) length += 4;
+          while (length < maximum && raw[position + length] === raw[candidate + length]) length++;
+          lastPosition[distance] = position;
+          lastEnd[distance] = position + length;
+          if (length > longest) {
+            if (used === records.length) {
+              const larger = new Uint32Array(records.length * 2);
+              larger.set(records);
+              records = larger;
+            }
+            records[used++] = (distance << 9) | length;
+            longest = length;
           }
-          records[used++] = (distance << 9) | length;
-          longest = length;
         }
+        if (position - candidate === 32768) break;
+        candidate = links[candidate & 32767];
       }
-      if (position - candidate === 32768) break;
-      candidate = previous[candidate & 32767];
     }
   }
   offsets[end - start] = used;
@@ -398,18 +419,22 @@ function findMatches(raw, start, end, head, previous, run, chainLimit) {
 
 function parseBlock(raw, start, end, matches, literalCosts, distanceCosts) {
   const size = end - start;
-  const stride = size + 259;
+  const stride = 512;
   const minima = new Uint32Array(stride * 9);
   minima.fill(0xffffffff);
-  for (let level = 0; level < 9; level++) minima[level * stride + size] = size & 511;
+  for (let level = 0; level < 9; level++) minima[level * stride + (size & 511)] = size & 511;
   const lengths = new Uint16Array(size);
   const distances = new Uint16Array(size);
   const groupStarts = [];
   const groupEnds = [];
   const groupCosts = [];
+  const lengthPrice = new Uint8Array(259);
+  let minimumLengthPrice = 255;
   for (let length = 3; length <= 258; length++) {
     const symbol = lengthSymbol[length];
     const cost = (literalCosts[symbol] || 15) + lengthExtra[symbol - 257];
+    lengthPrice[length] = cost;
+    minimumLengthPrice = Math.min(minimumLengthPrice, cost);
     const last = groupCosts.length - 1;
     if (last >= 0 && groupCosts[last] === cost) groupEnds[last] = length;
     else {
@@ -424,7 +449,7 @@ function parseBlock(raw, start, end, matches, literalCosts, distanceCosts) {
     distancePrice[distance] = (distanceCosts[symbol] || 15) + distanceExtra[symbol];
   }
   for (let position = size - 1; position >= 0; position--) {
-    let bestCost = (minima[position + 1] >>> 9) + (literalCosts[raw[start + position]] || 15);
+    let bestCost = (minima[(position + 1) & 511] >>> 9) + (literalCosts[raw[start + position]] || 15);
     let bestLength = 1;
     let bestDistance = 0;
     let cheapestDistance = 0;
@@ -441,6 +466,19 @@ function parseBlock(raw, start, end, matches, literalCosts, distanceCosts) {
       }
       const low = record === first ? 3 : (matches.records[record - 1] & 511) + 1;
       const high = match & 511;
+      if (high >= 32 && lengthPrice[high] === minimumLengthPrice) {
+        const fullCost = (minima[(position + high) & 511] >>> 9) + lengthPrice[high] + cheapestPrice;
+        if (fullCost < bestCost) {
+          bestCost = fullCost;
+          bestLength = high;
+          bestDistance = cheapestDistance;
+        }
+        const level = rangeLog[high - low + 1];
+        const base = level * stride;
+        const left = minima[base + ((position + low) & 511)];
+        const right = minima[base + ((position + high + 1 - (1 << level)) & 511)];
+        if (((Math.min(left, right) >>> 9) + minimumLengthPrice + cheapestPrice) >= bestCost) continue;
+      }
       while (group >= 0 && groupStarts[group] > high) group--;
       let current = group;
       while (current >= 0 && groupEnds[current] >= low) {
@@ -448,8 +486,8 @@ function parseBlock(raw, start, end, matches, literalCosts, distanceCosts) {
         const through = Math.min(high, groupEnds[current]);
         const level = rangeLog[through - from + 1];
         const base = level * stride;
-        const left = minima[base + position + from];
-        const right = minima[base + position + through + 1 - (1 << level)];
+        const left = minima[base + ((position + from) & 511)];
+        const right = minima[base + ((position + through + 1 - (1 << level)) & 511)];
         const packed = left < right ? left : right;
         const cost = (packed >>> 9) + groupCosts[current] + cheapestPrice;
         if (cost < bestCost) {
@@ -465,12 +503,12 @@ function parseBlock(raw, start, end, matches, literalCosts, distanceCosts) {
     }
     lengths[position] = bestLength;
     distances[position] = bestDistance;
-    minima[position] = bestCost * 512 + (position & 511);
+    minima[position & 511] = bestCost * 512 + (position & 511);
     for (let level = 1, half = 1; level < 9; level++, half *= 2) {
-      const base = (level - 1) * stride + position;
-      const left = minima[base];
-      const right = minima[base + half];
-      minima[base + stride] = left < right ? left : right;
+      const base = (level - 1) * stride;
+      const left = minima[base + (position & 511)];
+      const right = minima[base + ((position + half) & 511)];
+      minima[base + stride + (position & 511)] = left < right ? left : right;
     }
   }
   const literalFrequency = new Uint32Array(286);
@@ -519,9 +557,7 @@ function treeRuns(lengths) {
   return runs;
 }
 
-function writeBlock(writer, raw, start, end, parsed, literalLengths, distanceLengths, final) {
-  const literalCodes = canonicalCodes(literalLengths);
-  const distanceCodes = canonicalCodes(distanceLengths);
+function describeBlock(parsed, literalLengths, distanceLengths) {
   let literalCount = 286;
   let distanceCount = 30;
   while (literalCount > 257 && !literalLengths[literalCount - 1]) literalCount--;
@@ -533,10 +569,21 @@ function writeBlock(writer, raw, start, end, parsed, literalLengths, distanceLen
   const codeFrequency = new Uint32Array(19);
   for (const run of runs) codeFrequency[run[0]]++;
   const codeLengths = huffmanLengths(codeFrequency, 7);
-  const codeCodes = canonicalCodes(codeLengths);
   const permutation = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
   let codeCount = 19;
   while (codeCount > 4 && !codeLengths[permutation[codeCount - 1]]) codeCount--;
+  let bitLength = 17 + 3 * codeCount;
+  for (const run of runs) bitLength += codeLengths[run[0]] + run[2];
+  for (let symbol = 0; symbol < 286; symbol++) bitLength += parsed.literalFrequency[symbol] * (literalLengths[symbol] + (symbol >= 257 ? lengthExtra[symbol - 257] : 0));
+  for (let symbol = 0; symbol < 30; symbol++) bitLength += parsed.distanceFrequency[symbol] * (distanceLengths[symbol] + distanceExtra[symbol]);
+  return { literalCount, distanceCount, codeCount, permutation, runs, codeLengths, bitLength };
+}
+
+function writeBlock(writer, raw, start, end, parsed, literalLengths, distanceLengths, final, description) {
+  const literalCodes = canonicalCodes(literalLengths);
+  const distanceCodes = canonicalCodes(distanceLengths);
+  const { literalCount, distanceCount, codeCount, permutation, runs, codeLengths } = description;
+  const codeCodes = canonicalCodes(codeLengths);
   writer.write(final ? 5 : 4, 3);
   writer.write(literalCount - 257, 5);
   writer.write(distanceCount - 1, 5);
@@ -571,23 +618,30 @@ function originalDeflate(raw) {
   head.fill(-1);
   const previous = new Int32Array(32768);
   previous.fill(-1);
+  const longHead = new Int32Array(262144);
+  longHead.fill(-1);
+  const longPrevious = new Int32Array(32768);
+  longPrevious.fill(-1);
   const run = new Uint16Array(raw.length);
   for (let position = raw.length - 1; position >= 0; position--) run[position] = position + 1 < raw.length && raw[position] === raw[position + 1] ? Math.min(258, run[position + 1] + 1) : 1;
   const chainLimit = raw.length > 2000000 ? 64 : 128;
   const blockSize = 100000;
   for (let start = 0; start < raw.length; start += blockSize) {
     const end = Math.min(raw.length, start + blockSize);
-    const matches = findMatches(raw, start, end, head, previous, run, chainLimit);
+    const matches = findMatches(raw, start, end, head, previous, run, chainLimit, longHead, longPrevious);
     let literalLengths = new Uint8Array(286);
     for (let symbol = 0; symbol < 286; symbol++) literalLengths[symbol] = symbol < 144 ? 8 : symbol < 256 ? 9 : symbol < 280 ? 7 : 8;
     let distanceLengths = new Uint8Array(30).fill(5);
     let parsed;
+    let best = null;
     for (let iteration = 0; iteration < 2; iteration++) {
       parsed = parseBlock(raw, start, end, matches, literalLengths, distanceLengths);
       literalLengths = huffmanLengths(parsed.literalFrequency, 15);
       distanceLengths = huffmanLengths(parsed.distanceFrequency, 15);
+      const description = describeBlock(parsed, literalLengths, distanceLengths);
+      if (!best || description.bitLength < best.description.bitLength) best = { parsed, literalLengths, distanceLengths, description };
     }
-    writeBlock(writer, raw, start, end, parsed, literalLengths, distanceLengths, end === raw.length);
+    writeBlock(writer, raw, start, end, best.parsed, best.literalLengths, best.distanceLengths, end === raw.length, best.description);
   }
   return writer.finish(raw);
 }
@@ -624,27 +678,16 @@ for (const identifier of readdirSync(inputDirectory).sort()) {
   try {
     const form = reduce(decode(readFileSync(source)));
     let best = null;
-    const screened = [];
     for (const alternative of paletteAlternatives(form)) {
       for (const filtered of filterCandidates(alternative.samples, alternative.channels)) {
-        const standard = deflateSync(filtered, { level: 6 });
+        const standard = deflateSync(filtered, { level: 9 });
         const candidate = { form: alternative, raw: filtered, stream: standard };
         if (!best || standard.length < best.stream.length) best = candidate;
-        screened.push(candidate);
-        screened.sort((first, second) => first.stream.length - second.stream.length);
-        if (screened.length > 3) screened.pop();
       }
     }
-    for (const candidate of screened) {
-      candidate.stream = deflateSync(candidate.raw, { level: 9 });
-    }
-    screened.sort((first, second) => first.stream.length - second.stream.length);
-    best = screened[0];
-    for (const candidate of screened.slice(0, 1)) {
-      const custom = originalDeflate(candidate.raw);
-      if (!inflateSync(custom).equals(candidate.raw)) throw new Error('DEFLATE round trip');
-      if (custom.length < best.stream.length) best = { ...candidate, stream: custom };
-    }
+    const custom = originalDeflate(best.raw);
+    if (!inflateSync(custom).equals(best.raw)) throw new Error('DEFLATE round trip');
+    if (custom.length < best.stream.length) best.stream = custom;
     writeFileSync(target, encode(best.form, best.stream));
   } catch (error) {
     console.error(identifier + ': ' + String(error));
